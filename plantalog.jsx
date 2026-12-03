@@ -24,6 +24,19 @@ async function initSupabase() {
     });
   }
   window.__supabase_client = window.supabase.createClient(SUPA_URL, SUPA_KEY, {
+    // A write started as the app goes to the background (the flush on
+    // visibilitychange/pagehide) is sent with keepalive, so the browser
+    // finishes it even if the page is suspended before the response comes back.
+    global: {
+      fetch: (url, opts = {}) => {
+        const writing = opts.method && opts.method !== "GET" && opts.method !== "HEAD";
+        if (writing && document.visibilityState === "hidden") {
+          // keepalive bodies are capped at 64 KB; fall back to a normal request.
+          return fetch(url, { ...opts, keepalive: true }).catch(() => fetch(url, opts));
+        }
+        return fetch(url, opts);
+      },
+    },
     auth: {
       persistSession: true,
       autoRefreshToken: true,
@@ -89,6 +102,73 @@ async function sbSavePlants(userId, plants) {
   });
   const { error } = await sb.from("plants").upsert(rows, { onConflict: "id" });
   if (error) { console.error("sbSavePlants", error); return; }
+}
+
+// ─── Plant sync bookkeeping ───────────────────────────────────────────────────
+// Watering used to be lost now and then: a plant was checked off, but the next
+// morning it was back in Water, a day late. Two things caused it:
+//  1. Every save wrote the WHOLE plant list from memory. A copy of the app that
+//     had been sitting open since an earlier day (another device, a browser
+//     tab, or the phone app resumed from the background) wrote its stale list
+//     on its next change, putting yesterday's lastWatered values back.
+//  2. A save still in flight when the app went to the background could be
+//     dropped by iOS, and on the next launch the cloud copy won, so nothing
+//     ever retried it.
+// Now only plants that differ from what the cloud is known to hold are sent,
+// ids not yet confirmed saved are remembered in localStorage and pushed again
+// on the next launch or return to the foreground, and the cloud copy is pulled
+// fresh whenever the app comes back to the foreground.
+const PLANTS_UNSYNCED_KEY = "pt_plants_unsynced";
+
+// JSON with sorted keys: Postgres jsonb does not keep key order, so a plain
+// JSON.stringify would see every plant loaded from the cloud as changed.
+function stableJson(v) {
+  if (Array.isArray(v)) return "[" + v.map(x => stableJson(x === undefined ? null : x)).join(",") + "]";
+  if (v && typeof v === "object") {
+    return "{" + Object.keys(v).filter(k => v[k] !== undefined).sort()
+      .map(k => JSON.stringify(k) + ":" + stableJson(v[k])).join(",") + "}";
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+const plantRowKey = p => { const { id, ...rest } = p; return stableJson(rest); };
+const hasUnuploadedPhotos = p => !!(p.photos && p.photos.some(ph => ph && ph.startsWith("data:")));
+
+function readUnsynced(userId) {
+  try {
+    const v = JSON.parse(localStorage.getItem(PLANTS_UNSYNCED_KEY) || "null");
+    return v && v.userId === userId && Array.isArray(v.ids) ? new Set(v.ids) : new Set();
+  } catch { return new Set(); }
+}
+function writeUnsynced(userId, ids) {
+  try {
+    if (ids.size) localStorage.setItem(PLANTS_UNSYNCED_KEY, JSON.stringify({ userId, ids: [...ids] }));
+    else localStorage.removeItem(PLANTS_UNSYNCED_KEY);
+  } catch {}
+}
+
+// Like sbSavePlants, but throws on failure so the caller knows to retry.
+async function sbUpsertPlants(userId, plants) {
+  const sb = getSupabase();
+  if (!sb) throw new Error("Supabase not ready");
+  if (!plants.length) return;
+  const rows = plants.map(p => { const { id, ...rest } = p; return { id, user_id: userId, data: rest }; });
+  const { error } = await sb.from("plants").upsert(rows, { onConflict: "id" });
+  if (error) { console.error("sbUpsertPlants", error); throw error; }
+}
+
+// Cloud plants, with any local edits that never reached the cloud laid on top.
+// Local copies in pt_plants keep photo URLs; photos: null there means the
+// plant had unuploaded photos, so the cloud's photos are kept.
+function mergeUnsyncedPlants(cloudPlants, localPlants, unsyncedIds) {
+  if (!unsyncedIds.size || !Array.isArray(localPlants)) return cloudPlants;
+  const localById = new Map(localPlants.map(p => [p.id, p]));
+  const cloudIds = new Set(cloudPlants.map(p => p.id));
+  const fix = (local, cloud) => local.photos == null
+    ? { ...local, photos: (cloud && cloud.photos) || [], primaryPhoto: cloud ? cloud.primaryPhoto ?? null : null }
+    : local;
+  const merged = cloudPlants.map(c => unsyncedIds.has(c.id) && localById.has(c.id) ? fix(localById.get(c.id), c) : c);
+  unsyncedIds.forEach(id => { if (!cloudIds.has(id) && localById.has(id)) merged.push(fix(localById.get(id), null)); });
+  return merged;
 }
 
 async function sbDeletePlants(userId, ids) {
@@ -3348,6 +3428,9 @@ function App() {
   // A single shared timer here was a real bug: watering a plant right after
   // any room change would clearTimeout() the room save before it ever fired,
   // silently dropping it with no error.
+  const plantsRef     = useRef(null);
+  plantsRef.current   = plants;
+  const syncedPlants  = useRef(new Map());   // id -> plantRowKey of the copy the cloud holds
   const syncTimers    = useRef({});
   const pendingSyncFns = useRef({});
 
@@ -3416,8 +3499,14 @@ function App() {
             return plant;
           }));
 
+          // What the cloud holds right now; the save effect sends only plants
+          // that differ from this. Edits that never reached the cloud (still
+          // listed as unsynced) are laid back on top so they get sent again.
+          syncedPlants.current = new Map(basePlants.map(p => [p.id, plantRowKey(p)]));
+          const merged = mergeUnsyncedPlants(plantsWithPhotos, await loadData("pt_plants"), readUnsynced(user.id));
+
           setRooms(resolvedRooms);
-          setPlants(plantsWithPhotos.map(withSortedPhotos));
+          setPlants(merged.map(withSortedPhotos));
           if (!sbRooms)  await sbSaveRooms(user.id, DEFAULT_ROOMS);
           if (!sbPlants) await sbSavePlants(user.id, DEFAULT_PLANTS);
 
@@ -3435,7 +3524,7 @@ function App() {
           const rooms  = r || SEED_ROOMS;
           const plants = (p || SEED_PLANTS).map(plant => {
             const stored = photoMap[plant.id];
-            if (!stored || !(stored.photos || []).length) return plant;
+            if (!stored || !(stored.photos || []).length) return { ...plant, photos: plant.photos || [] };
             return {...plant, photos: stored.photos, primaryPhoto: stored.primaryPhoto};
           });
           setRooms(rooms);
@@ -3591,10 +3680,63 @@ function App() {
         if (p.photos && p.photos.length > 0) savePhotos(p.id, p.photos, p.primaryPhoto);
       });
     }
-    const stripped = plants.map(p => ({...p, photos: [], primaryPhoto: null}));
+    // The local copy keeps photo URLs (it is what an unsynced edit is restored
+    // from on the next launch); inline image data is left to IndexedDB.
+    const stripped = plants.map(p => hasUnuploadedPhotos(p) ? {...p, photos: null, primaryPhoto: null} : p);
     saveData("pt_plants", stripped);
-    if (!PREVIEW_MODE && user) triggerSync("plants", () => sbSavePlants(user.id, plants));
+    if (!PREVIEW_MODE && user) {
+      // Remember which plants the cloud doesn't have yet, so a write lost to
+      // a closed or suspended app is retried rather than forgotten.
+      writeUnsynced(user.id, new Set(plants.filter(p => syncedPlants.current.get(p.id) !== plantRowKey(p)).map(p => p.id)));
+      triggerSync("plants", pushPlants);
+    }
   }, [plants, loaded]);
+
+  // Sends only the plants that differ from the cloud copy, using the latest
+  // state at the moment it runs.
+  async function pushPlants() {
+    if (PREVIEW_MODE || !user) return;
+    const changed = (plantsRef.current || []).filter(p =>
+      !hasUnuploadedPhotos(p) && syncedPlants.current.get(p.id) !== plantRowKey(p));
+    if (changed.length) {
+      await sbUpsertPlants(user.id, changed);
+      changed.forEach(p => syncedPlants.current.set(p.id, plantRowKey(p)));
+    }
+    writeUnsynced(user.id, new Set((plantsRef.current || [])
+      .filter(p => syncedPlants.current.get(p.id) !== plantRowKey(p)).map(p => p.id)));
+  }
+
+  // Coming back to the foreground: send anything still unsaved, then take the
+  // cloud copy, so a day-old in-memory list never stands in for the real one.
+  async function refreshFromCloud() {
+    if (PREVIEW_MODE || !user || !loaded || !plantsRef.current) return;
+    if (pendingSyncFns.current.plants || readUnsynced(user.id).size) {
+      try { await pushPlants(); } catch { return; }   // offline: keep local state
+      if (readUnsynced(user.id).size) return;
+    }
+    const before = plantsRef.current;
+    const cloud = await sbLoadPlants(user.id);
+    // Skip if the load failed or anything changed here while it was loading.
+    if (!cloud || plantsRef.current !== before || pendingSyncFns.current.plants) return;
+    const cloudKeys = new Map(cloud.map(p => [p.id, plantRowKey(p)]));
+    const same = before.length === cloud.length && before.every(p => cloudKeys.get(p.id) === plantRowKey(p));
+    syncedPlants.current = cloudKeys;
+    if (!same) setPlants(cloud.map(withSortedPhotos));
+  }
+  const refreshRef = useRef(refreshFromCloud);
+  refreshRef.current = refreshFromCloud;
+  useEffect(() => {
+    function onVisible() {
+      if (document.visibilityState !== "visible") return;
+      // The midnight tick runs once a minute and is paused while suspended,
+      // so update the date right away instead of leaving yesterday's for up
+      // to a minute (a plant watered then would be logged on yesterday).
+      setTodayDate(prev => { const now = fmt(getToday()); return prev !== now ? now : prev; });
+      refreshRef.current();
+    }
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
 
   // ── Save settings ──
   useEffect(() => {
