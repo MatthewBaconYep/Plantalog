@@ -3732,11 +3732,32 @@ function App() {
       // so update the date right away instead of leaving yesterday's for up
       // to a minute (a plant watered then would be logged on yesterday).
       setTodayDate(prev => { const now = fmt(getToday()); return prev !== now ? now : prev; });
+      // A visibilitychange, focus and online can arrive together; one pull is enough.
+      if (Date.now() - lastRefresh.current < 5000) return;
+      lastRefresh.current = Date.now();
       refreshRef.current();
     }
+    // A laptop browser tab can stay open and visible for days, and waking the
+    // laptop or clicking back into the window doesn't fire visibilitychange,
+    // so window focus and the network coming back count as returning too.
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    window.addEventListener("online", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+      window.removeEventListener("online", onVisible);
+    };
   }, []);
+  const lastRefresh = useRef(0);
+  // A new day starting with the app open: pull too, in case plants were
+  // watered on another device since this one last loaded.
+  const firstDay = useRef(true);
+  useEffect(() => {
+    if (firstDay.current) { firstDay.current = false; return; }
+    lastRefresh.current = Date.now();
+    refreshRef.current();
+  }, [todayDate]);
 
   // ── Save settings ──
   useEffect(() => {
