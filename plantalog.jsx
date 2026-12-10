@@ -24,13 +24,12 @@ async function initSupabase() {
     });
   }
   window.__supabase_client = window.supabase.createClient(SUPA_URL, SUPA_KEY, {
-    // A write started as the app goes to the background (the flush on
-    // visibilitychange/pagehide) is sent with keepalive, so the browser
+    // A push started as the app goes to the background (the flush on
+    // visibilitychange/pagehide: a read of the rows, then the write) is sent with keepalive, so the browser
     // finishes it even if the page is suspended before the response comes back.
     global: {
       fetch: (url, opts = {}) => {
-        const writing = opts.method && opts.method !== "GET" && opts.method !== "HEAD";
-        if (writing && document.visibilityState === "hidden") {
+        if (document.visibilityState === "hidden") {
           // keepalive bodies are capped at 64 KB; fall back to a normal request.
           return fetch(url, { ...opts, keepalive: true }).catch(() => fetch(url, opts));
         }
@@ -104,21 +103,28 @@ async function sbSavePlants(userId, plants) {
   if (error) { console.error("sbSavePlants", error); return; }
 }
 
-// ─── Plant sync bookkeeping ───────────────────────────────────────────────────
-// Watering used to be lost now and then: a plant was checked off, but the next
-// morning it was back in Water, a day late. Two things caused it:
-//  1. Every save wrote the WHOLE plant list from memory. A copy of the app that
-//     had been sitting open since an earlier day (another device, a browser
-//     tab, or the phone app resumed from the background) wrote its stale list
-//     on its next change, putting yesterday's lastWatered values back.
-//  2. A save still in flight when the app went to the background could be
-//     dropped by iOS, and on the next launch the cloud copy won, so nothing
-//     ever retried it.
-// Now only plants that differ from what the cloud is known to hold are sent,
-// ids not yet confirmed saved are remembered in localStorage and pushed again
-// on the next launch or return to the foreground, and the cloud copy is pulled
-// fresh whenever the app comes back to the foreground.
-const PLANTS_UNSYNCED_KEY = "pt_plants_unsynced";
+// ─── Plant sync ───────────────────────────────────────────────────────────────
+// Waterings used to go missing now and then: a plant was checked off, and the
+// next morning it was back in Water, a day late. Each device kept a copy of
+// the plant list, and a copy that was out of date (a window left open for
+// days, an app resumed from the background, a save that never confirmed)
+// could send its older values back over newer ones.
+//
+// So every edit is now recorded per FIELD with the time it was made, and kept
+// in localStorage until the cloud has it. A push reads the plant's current
+// cloud row, applies only the fields this device edited, and only where its
+// edit is newer than the time stored for that field in the row (data._at).
+// An out-of-date copy can no longer put back a value it never changed, and an
+// edit can never beat a newer one from another device.
+//
+// Each push also appends to the plant's data._log (the last 40 writes, with
+// device, app version, the fields set and their old and new values, and any
+// edit that lost to a newer one), so if a watering ever goes missing again the
+// plant's own row shows who wrote what, and when.
+const PLANT_EDITS_KEY = "pt_plant_edits";
+const PLANT_LOG_MAX = 40;
+const SYNC_FIELDS_SKIP = new Set(["id", "_at", "_log"]);
+const PHOTO_FIELDS = new Set(["photos", "primaryPhoto", "photoDates"]);
 
 // JSON with sorted keys: Postgres jsonb does not keep key order, so a plain
 // JSON.stringify would see every plant loaded from the cloud as changed.
@@ -133,17 +139,106 @@ function stableJson(v) {
 const plantRowKey = p => { const { id, ...rest } = p; return stableJson(rest); };
 const hasUnuploadedPhotos = p => !!(p.photos && p.photos.some(ph => ph && ph.startsWith("data:")));
 
-function readUnsynced(userId) {
-  try {
-    const v = JSON.parse(localStorage.getItem(PLANTS_UNSYNCED_KEY) || "null");
-    return v && v.userId === userId && Array.isArray(v.ids) ? new Set(v.ids) : new Set();
-  } catch { return new Set(); }
+// Fields whose value differs between two versions of a plant.
+function changedPlantFields(a, b) {
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+  return [...keys].filter(k => !SYNC_FIELDS_SKIP.has(k) &&
+    stableJson((a || {})[k]) !== stableJson((b || {})[k]));
 }
-function writeUnsynced(userId, ids) {
+
+// Pending edits: { [plantId]: { [field]: { v, at } | { del:true, at } } }
+function readPlantEdits(userId) {
   try {
-    if (ids.size) localStorage.setItem(PLANTS_UNSYNCED_KEY, JSON.stringify({ userId, ids: [...ids] }));
-    else localStorage.removeItem(PLANTS_UNSYNCED_KEY);
+    const v = JSON.parse(localStorage.getItem(PLANT_EDITS_KEY) || "null");
+    return v && v.userId === userId && v.edits && typeof v.edits === "object" ? v.edits : {};
+  } catch { return {}; }
+}
+function writePlantEdits(userId, edits) {
+  try {
+    if (Object.keys(edits).length) localStorage.setItem(PLANT_EDITS_KEY, JSON.stringify({ userId, edits }));
+    else localStorage.removeItem(PLANT_EDITS_KEY);
   } catch {}
+}
+
+// Save failures and sign-in changes on this device. A failed save leaves no
+// trace in the cloud, so they're kept here and attached to the plant log on
+// the next save that gets through (entry.trouble).
+const SYNC_DIAG_KEY = "pt_sync_diag";
+function noteSyncEvent(ev, detail) {
+  try {
+    const a = JSON.parse(localStorage.getItem(SYNC_DIAG_KEY) || "[]");
+    a.push(detail == null ? { t: new Date().toISOString(), ev } : { t: new Date().toISOString(), ev, d: String(detail).slice(0, 200) });
+    localStorage.setItem(SYNC_DIAG_KEY, JSON.stringify(a.slice(-60)));
+  } catch {}
+}
+function takeSyncEvents() {
+  try {
+    const a = JSON.parse(localStorage.getItem(SYNC_DIAG_KEY) || "[]");
+    localStorage.removeItem(SYNC_DIAG_KEY);
+    return a;
+  } catch { return []; }
+}
+
+// A plant with pending edits applied, newest edit per field winning.
+// Returns the plant, the fields applied (with old and new values for the log)
+// and the fields whose edit lost to a newer value already in the row.
+function applyPlantEdits(base, id, fieldEdits) {
+  const plant = base ? { ...base } : { id };
+  const at = { ...(plant._at || {}) };
+  const set = {}, lost = [];
+  Object.keys(fieldEdits || {}).forEach(f => {
+    const e = fieldEdits[f];
+    if (e.at < (at[f] || 0)) { lost.push(f); return; }
+    const before = plant[f];
+    if (e.del) delete plant[f]; else plant[f] = e.v;
+    at[f] = e.at;
+    if (stableJson(before) !== stableJson(plant[f])) set[f] = [logValue(f, before), logValue(f, plant[f])];
+  });
+  plant._at = at;
+  return { plant, set, lost };
+}
+function logValue(f, v) {
+  if (PHOTO_FIELDS.has(f) || f === "leaves" || f === "notes") return v == null ? null : "(changed)";
+  return v === undefined ? null : v;
+}
+
+// Only fields changed in the edit form, laid onto the plant as it is now, so
+// a form left open while another device watered can't put the old date back.
+function applyFormEdits(orig, saved, current) {
+  if (!orig || !current) return saved;
+  const next = { ...current };
+  changedPlantFields(orig, saved).forEach(f => {
+    if (saved[f] === undefined) delete next[f]; else next[f] = saved[f];
+  });
+  return next;
+}
+
+// Which copy of the app is writing, for the log.
+const PLANT_DEVICE = (() => {
+  try {
+    let id = localStorage.getItem("pt_device_id");
+    if (!id) { id = Math.random().toString(36).slice(2, 6); localStorage.setItem("pt_device_id", id); }
+    const ua = navigator.userAgent;
+    const standalone = navigator.standalone ||
+      (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+    const kind = /iPhone|iPad/.test(ua) ? "iPhone" : /Macintosh/.test(ua) ? "Mac" : "other";
+    const browser = /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "browser";
+    return `${kind} ${standalone ? "app" : browser} ${id}`;
+  } catch { return "unknown"; }
+})();
+const APP_VERSION = (() => {
+  try {
+    const s = document.querySelector('script[src*="plantalog.jsx"]');
+    return (s && new URL(s.src, location.href).searchParams.get("v")) || "?";
+  } catch { return "?"; }
+})();
+
+async function sbLoadPlantsById(userId, ids) {
+  const sb = getSupabase();
+  if (!sb) throw new Error("Supabase not ready");
+  const { data, error } = await sb.from("plants").select("*").eq("user_id", userId).in("id", ids);
+  if (error) { console.error("sbLoadPlantsById", error); throw error; }
+  return new Map((data || []).filter(r => r.data).map(r => [r.id, { ...r.data, id: r.id }]));
 }
 
 // Like sbSavePlants, but throws on failure so the caller knows to retry.
@@ -156,19 +251,15 @@ async function sbUpsertPlants(userId, plants) {
   if (error) { console.error("sbUpsertPlants", error); throw error; }
 }
 
-// Cloud plants, with any local edits that never reached the cloud laid on top.
-// Local copies in pt_plants keep photo URLs; photos: null there means the
-// plant had unuploaded photos, so the cloud's photos are kept.
-function mergeUnsyncedPlants(cloudPlants, localPlants, unsyncedIds) {
-  if (!unsyncedIds.size || !Array.isArray(localPlants)) return cloudPlants;
-  const localById = new Map(localPlants.map(p => [p.id, p]));
-  const cloudIds = new Set(cloudPlants.map(p => p.id));
-  const fix = (local, cloud) => local.photos == null
-    ? { ...local, photos: (cloud && cloud.photos) || [], primaryPhoto: cloud ? cloud.primaryPhoto ?? null : null }
-    : local;
-  const merged = cloudPlants.map(c => unsyncedIds.has(c.id) && localById.has(c.id) ? fix(localById.get(c.id), c) : c);
-  unsyncedIds.forEach(id => { if (!cloudIds.has(id) && localById.has(id)) merged.push(fix(localById.get(id), null)); });
-  return merged;
+// Cloud plants with this device's pending edits applied, plus plants created
+// here that haven't reached the cloud yet.
+function withPendingEdits(cloudPlants, edits) {
+  const ids = new Set(cloudPlants.map(p => p.id));
+  const out = cloudPlants.map(p => edits[p.id] ? applyPlantEdits(p, p.id, edits[p.id]).plant : p);
+  Object.keys(edits).forEach(id => {
+    if (!ids.has(id) && edits[id].name) out.push(applyPlantEdits(null, id, edits[id]).plant);
+  });
+  return out;
 }
 
 async function sbDeletePlants(userId, ids) {
@@ -3430,7 +3521,9 @@ function App() {
   // silently dropping it with no error.
   const plantsRef     = useRef(null);
   plantsRef.current   = plants;
-  const syncedPlants  = useRef(new Map());   // id -> plantRowKey of the copy the cloud holds
+  const prevPlants    = useRef(null);        // last plant list recordPlantEdits saw
+  const fromCloud     = useRef(new WeakSet()); // plant objects taken from the cloud, not edits
+  const pushChain     = useRef(Promise.resolve());
   const syncTimers    = useRef({});
   const pendingSyncFns = useRef({});
 
@@ -3443,6 +3536,7 @@ function App() {
       if (session?.user) setUser(session.user);
       setAuthLoaded(true);
       sb.auth.onAuthStateChange((_event, session) => {
+        if (_event !== "INITIAL_SESSION" && _event !== "TOKEN_REFRESHED") noteSyncEvent("auth " + _event);
         if (_event === "PASSWORD_RECOVERY") setPasswordRecovery(true);
         setUser(session?.user || null);
       });
@@ -3499,14 +3593,39 @@ function App() {
             return plant;
           }));
 
-          // What the cloud holds right now; the save effect sends only plants
-          // that differ from this. Edits that never reached the cloud (still
-          // listed as unsynced) are laid back on top so they get sent again.
-          syncedPlants.current = new Map(basePlants.map(p => [p.id, plantRowKey(p)]));
-          const merged = mergeUnsyncedPlants(plantsWithPhotos, await loadData("pt_plants"), readUnsynced(user.id));
+          // Edits this device made that the cloud hasn't confirmed are laid
+          // back on top (each only if still newer than the cloud's), and
+          // pushed again below. The old id-only list is retired: it could
+          // put back a whole out-of-date plant.
+          const pending = readPlantEdits(user.id);
+          try {
+            // Saves the previous version still had waiting (ids only, with
+            // the plants in pt_plants) carry over as edits, but only dates
+            // later than the cloud's, and stamped oldest (at: 1) so any edit
+            // made under this version beats them.
+            const old = JSON.parse(localStorage.getItem("pt_plants_unsynced") || "null");
+            if (old && old.userId === user.id && Array.isArray(old.ids) && old.ids.length) {
+              const localById = new Map(((await loadData("pt_plants")) || []).map(p => [p.id, p]));
+              const cloudById = new Map(plantsWithPhotos.map(p => [p.id, p]));
+              old.ids.forEach(id => {
+                const l = localById.get(id), c = cloudById.get(id);
+                if (!l || !c) return;
+                ["lastWatered", "pottedDate"].forEach(f => {
+                  if (l[f] && (!c[f] || l[f] > c[f]) && !(pending[id] && pending[id][f]))
+                    (pending[id] = pending[id] || {})[f] = { v: l[f], at: 1 };
+                });
+              });
+              writePlantEdits(user.id, pending);
+              noteSyncEvent("carried over unsaved from previous version", old.ids.length + " plants");
+            }
+            localStorage.removeItem("pt_plants_unsynced");
+          } catch {}
+          if (Object.keys(pending).length) noteSyncEvent("launch with unsaved edits", Object.keys(pending).length + " plants");
+          const merged = markFromCloud(withPendingEdits(plantsWithPhotos, pending).map(withSortedPhotos));
 
           setRooms(resolvedRooms);
-          setPlants(merged.map(withSortedPhotos));
+          setPlants(merged);
+          if (Object.keys(pending).length) triggerSync("plants", () => pushPlants("retry at launch"));
           if (!sbRooms)  await sbSaveRooms(user.id, DEFAULT_ROOMS);
           if (!sbPlants) await sbSavePlants(user.id, DEFAULT_PLANTS);
 
@@ -3655,6 +3774,7 @@ function App() {
   // ── Save plants (local + cloud) ──
   useEffect(() => {
     if (!loaded || !saveReady.current || !plants) return;
+    if (!PREVIEW_MODE && user) recordPlantEdits(plants);
     if (!PREVIEW_MODE && user) {
       // Check if any plant has new base64 photos that need uploading
       const plantsNeedingUpload = plants.filter(p =>
@@ -3680,48 +3800,115 @@ function App() {
         if (p.photos && p.photos.length > 0) savePhotos(p.id, p.photos, p.primaryPhoto);
       });
     }
-    // The local copy keeps photo URLs (it is what an unsynced edit is restored
-    // from on the next launch); inline image data is left to IndexedDB.
-    const stripped = plants.map(p => hasUnuploadedPhotos(p) ? {...p, photos: null, primaryPhoto: null} : p);
+    const stripped = plants.map(p => hasUnuploadedPhotos(p) ? {...p, photos: [], primaryPhoto: null} : p);
     saveData("pt_plants", stripped);
-    if (!PREVIEW_MODE && user) {
-      // Remember which plants the cloud doesn't have yet, so a write lost to
-      // a closed or suspended app is retried rather than forgotten.
-      writeUnsynced(user.id, new Set(plants.filter(p => syncedPlants.current.get(p.id) !== plantRowKey(p)).map(p => p.id)));
-      triggerSync("plants", pushPlants);
-    }
+    if (!PREVIEW_MODE && user) triggerSync("plants", () => pushPlants("save"));
   }, [plants, loaded]);
 
-  // Sends only the plants that differ from the cloud copy, using the latest
-  // state at the moment it runs.
-  async function pushPlants() {
+  // Plant objects that came from the cloud (launch, refresh, after a push).
+  // recordPlantEdits skips them: they are the cloud's values, not edits.
+  function markFromCloud(list) {
+    list.forEach(p => fromCloud.current.add(p));
+    return list;
+  }
+
+  // Compares the new plant list with the last one seen and records every
+  // changed field as a pending edit, stamped with the time, until a push
+  // confirms the cloud has it.
+  function recordPlantEdits(next) {
+    const prev = prevPlants.current;
+    prevPlants.current = next;
+    if (!prev) { next.forEach(p => fromCloud.current.delete(p)); return; }
+    const prevById = new Map(prev.map(p => [p.id, p]));
+    const edits = readPlantEdits(user.id);
+    const now = Date.now();
+    let any = false;
+    next.forEach(p => {
+      if (fromCloud.current.has(p)) { fromCloud.current.delete(p); return; }
+      const old = prevById.get(p.id);
+      if (old === p) return;
+      changedPlantFields(old, p).forEach(f => {
+        // Photos are recorded once uploaded, when the inline data becomes URLs.
+        if (PHOTO_FIELDS.has(f) && hasUnuploadedPhotos(p)) return;
+        (edits[p.id] = edits[p.id] || {})[f] = p[f] === undefined ? { del: true, at: now } : { v: p[f], at: now };
+        any = true;
+      });
+    });
+    if (any) writePlantEdits(user.id, edits);
+  }
+
+  // Sends this device's pending edits: reads each plant's current cloud row,
+  // applies only the edited fields that are newer than the row's, appends to
+  // the row's log, and writes it. One push at a time.
+  function pushPlants(reason) {
+    const run = () => pushPlantsNow(reason);
+    pushChain.current = pushChain.current.then(run, run);
+    return pushChain.current;
+  }
+  async function pushPlantsNow(reason) {
     if (PREVIEW_MODE || !user) return;
-    const changed = (plantsRef.current || []).filter(p =>
-      !hasUnuploadedPhotos(p) && syncedPlants.current.get(p.id) !== plantRowKey(p));
-    if (changed.length) {
-      await sbUpsertPlants(user.id, changed);
-      changed.forEach(p => syncedPlants.current.set(p.id, plantRowKey(p)));
+    const edits = readPlantEdits(user.id);
+    const local = new Map((plantsRef.current || []).map(p => [p.id, p]));
+    // Plants gone from this device (purged) or still uploading photos wait.
+    const ids = Object.keys(edits).filter(id => local.has(id) && !hasUnuploadedPhotos(local.get(id)));
+    const dropped = Object.keys(edits).filter(id => !local.has(id));
+    if (!ids.length) {
+      if (dropped.length) { dropped.forEach(id => delete edits[id]); writePlantEdits(user.id, edits); }
+      return;
     }
-    writeUnsynced(user.id, new Set((plantsRef.current || [])
-      .filter(p => syncedPlants.current.get(p.id) !== plantRowKey(p)).map(p => p.id)));
+    let cloud;
+    try { cloud = await sbLoadPlantsById(user.id, ids); }
+    catch (e) { noteSyncEvent("save failed (read)", (e && (e.message || e.code)) || e); throw e; }
+    const t = new Date().toISOString();
+    const trouble = JSON.parse(localStorage.getItem(SYNC_DIAG_KEY) || "[]");
+    const rows = [];
+    ids.forEach(id => {
+      const fieldEdits = edits[id];
+      // Edits to a plant deleted on another device aren't sent; a plant
+      // created here (its name is among the edits) is.
+      if (!cloud.has(id) && !fieldEdits.name) return;
+      const { plant, set, lost } = applyPlantEdits(cloud.get(id) || null, id, fieldEdits);
+      const entry = { t, by: PLANT_DEVICE, v: APP_VERSION, why: reason, set };
+      if (lost.length) entry.lost = lost;
+      if (trouble.length) entry.trouble = trouble;
+      plant._log = [...((cloud.get(id) || {})._log || []), entry].slice(-PLANT_LOG_MAX);
+      rows.push(plant);
+    });
+    try { await sbUpsertPlants(user.id, rows); }
+    catch (e) { noteSyncEvent("save failed (write)", (e && (e.message || e.code)) || e); throw e; }
+    if (trouble.length) takeSyncEvents();
+    // Clear the edits that were sent, unless the field was edited again since.
+    const after = readPlantEdits(user.id);
+    [...ids, ...dropped].forEach(id => {
+      Object.keys(edits[id] || {}).forEach(f => {
+        if (after[id] && after[id][f] && after[id][f].at === edits[id][f].at) delete after[id][f];
+      });
+      if (after[id] && !Object.keys(after[id]).length) delete after[id];
+    });
+    writePlantEdits(user.id, after);
+    // Show what the cloud now holds for these plants (another device may have
+    // changed other fields), with any edit made here since laid on top.
+    const fresh = new Map(rows.map(r => [r.id,
+      withSortedPhotos(after[r.id] ? applyPlantEdits(r, r.id, after[r.id]).plant : r)]));
+    markFromCloud([...fresh.values()]);
+    setPlants(ps => ps.map(p => fresh.get(p.id) || p));
   }
 
   // Coming back to the foreground: send anything still unsaved, then take the
   // cloud copy, so a day-old in-memory list never stands in for the real one.
   async function refreshFromCloud() {
     if (PREVIEW_MODE || !user || !loaded || !plantsRef.current) return;
-    if (pendingSyncFns.current.plants || readUnsynced(user.id).size) {
-      try { await pushPlants(); } catch { return; }   // offline: keep local state
-      if (readUnsynced(user.id).size) return;
+    if (pendingSyncFns.current.plants || Object.keys(readPlantEdits(user.id)).length) {
+      try { await pushPlants("retry on return"); } catch { return; }   // offline: keep local state
     }
     const before = plantsRef.current;
     const cloud = await sbLoadPlants(user.id);
     // Skip if the load failed or anything changed here while it was loading.
     if (!cloud || plantsRef.current !== before || pendingSyncFns.current.plants) return;
-    const cloudKeys = new Map(cloud.map(p => [p.id, plantRowKey(p)]));
-    const same = before.length === cloud.length && before.every(p => cloudKeys.get(p.id) === plantRowKey(p));
-    syncedPlants.current = cloudKeys;
-    if (!same) setPlants(cloud.map(withSortedPhotos));
+    const next = withPendingEdits(cloud, readPlantEdits(user.id));
+    const keys = new Map(next.map(p => [p.id, plantRowKey(p)]));
+    const same = before.length === next.length && before.every(p => keys.get(p.id) === plantRowKey(p));
+    if (!same) setPlants(markFromCloud(next.map(withSortedPhotos)));
   }
   const refreshRef = useRef(refreshFromCloud);
   refreshRef.current = refreshFromCloud;
@@ -4185,7 +4372,8 @@ function App() {
     setPlants(mergedPlants);
     if (!PREVIEW_MODE && user) {
       sbSaveRooms(user.id, mergedRooms);
-      sbSavePlants(user.id, mergedPlants);
+      // Plants reach the cloud through the normal push (setPlants above), so
+      // each imported field carries its edit time like any other edit.
       migratePhotosToSupabase(user.id, mergedPlants, setPlants);
     } else {
       mergedPlants.forEach(p => {
@@ -5359,7 +5547,7 @@ function HomeScreen({ rooms, setRooms, plants, setPlants, showCardPhotos=true, u
           onSave={p=>{
             // A new plant (Add, or a clone) gets its id here so View can open on it.
             const saved = editPlant ? p : {...p, id:uid()};
-            setPlants(ps => editPlant ? ps.map(x=>x.id===saved.id?saved:x) : [...ps, saved]);
+            setPlants(ps => editPlant ? ps.map(x=>x.id===saved.id?applyFormEdits(editPlant,saved,x):x) : [...ps, saved]);
             // Saved from View, an edit or a clone of the plant on show: back to
             // View, on the plant just saved. Added from the + button: the list.
             if (detailPlant) { beginSwap("modal", saved); setDetailPlant(saved); }
@@ -7778,8 +7966,9 @@ function WaterScreen({ rooms, plants, setPlants, todayDate, showCardPhotos=true,
             <div className="repot-empty-icon">
               <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 11h18"/></svg>
             </div>
-            <div className="repot-empty-head">{nextRepot ? `Nothing due for ${nextRepotAway}` : "Nothing due to repot"}</div>
-            {nextRepot && <p className="repot-empty-body">Next up is <strong>{nextRepot.name}</strong> in {nextRepotMonth}. It’ll show up here when it’s close.</p>}
+            {/* This card came over from Repot with Repot's nextRepot, which
+                Water doesn't have, so it crashed the screen. */}
+            <div className="repot-empty-head">Nothing due in the next 7 days</div>
           </div>
         )}
       </div>
@@ -7796,7 +7985,7 @@ function WaterScreen({ rooms, plants, setPlants, todayDate, showCardPhotos=true,
       {showModal && <PlantModal enter={sheetSwap?"swap":"slide"} plant={editPlant} rooms={rooms}
         onSave={p=>{
           const saved = editPlant ? p : {...p, id:uid()};
-          setPlants(ps => editPlant ? ps.map(x=>x.id===saved.id?saved:x) : [...ps, saved]);
+          setPlants(ps => editPlant ? ps.map(x=>x.id===saved.id?applyFormEdits(editPlant,saved,x):x) : [...ps, saved]);
           if (detailPlant) { beginSwap("modal", saved); setDetailPlant(saved); }
           setShowModal(false); setEditPlant(null);
         }}
@@ -7971,7 +8160,7 @@ function RepotScreen({ rooms, plants, setPlants, todayDate, showCardPhotos=true,
       {showModal && <PlantModal enter={sheetSwap?"swap":"slide"} plant={editPlant} rooms={rooms}
         onSave={p=>{
           const saved = editPlant ? p : {...p, id:uid()};
-          setPlants(ps => editPlant ? ps.map(x=>x.id===saved.id?saved:x) : [...ps, saved]);
+          setPlants(ps => editPlant ? ps.map(x=>x.id===saved.id?applyFormEdits(editPlant,saved,x):x) : [...ps, saved]);
           if (detailPlant) { beginSwap("modal", saved); setDetailPlant(saved); }
           setShowModal(false); setEditPlant(null);
         }}
