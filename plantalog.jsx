@@ -83,6 +83,8 @@ async function sbLoadPlants(userId) {
   if (!sb) return null;
   const { data, error } = await sb.from("plants").select("*").eq("user_id", userId);
   if (error) { console.error("sbLoadPlants", error); return null; }
+  cloudPlantsLoaded = true;
+  (data || []).forEach(rememberCloudRow);
   if (!data || data.length === 0) return null;
   return data.map(r => {
     if (!r.data) return null;
@@ -111,9 +113,13 @@ async function sbSavePlants(userId, plants) {
 // could send its older values back over newer ones.
 //
 // So every edit is now recorded per FIELD with the time it was made, and kept
-// in localStorage until the cloud has it. A push reads the plant's current
-// cloud row, applies only the fields this device edited, and only where its
-// edit is newer than the time stored for that field in the row (data._at).
+// in localStorage until the cloud has it. A push takes the plant's cloud row,
+// applies only the fields this device edited, and only where its edit is
+// newer than the time stored for that field in the row (data._at). It writes
+// the moment an edit is made, in one request that only lands if the row is
+// still the one it was based on. (An earlier version waited 1.2 seconds, then
+// read and wrote in two steps: closing the app in between left waterings
+// unsent until that device was next opened.)
 // An out-of-date copy can no longer put back a value it never changed, and an
 // edit can never beat a newer one from another device.
 //
@@ -167,16 +173,19 @@ const SYNC_DIAG_KEY = "pt_sync_diag";
 function noteSyncEvent(ev, detail) {
   try {
     const a = JSON.parse(localStorage.getItem(SYNC_DIAG_KEY) || "[]");
-    a.push(detail == null ? { t: new Date().toISOString(), ev } : { t: new Date().toISOString(), ev, d: String(detail).slice(0, 200) });
+    const d = detail == null ? undefined : String(detail).slice(0, 200);
+    const last = a[a.length - 1];
+    // Retries of one failure count up on a single entry.
+    if (last && last.ev === ev && last.d === d) last.n = (last.n || 1) + 1;
+    else a.push({ t: new Date().toISOString(), ev, d });
     localStorage.setItem(SYNC_DIAG_KEY, JSON.stringify(a.slice(-60)));
   } catch {}
 }
-function takeSyncEvents() {
-  try {
-    const a = JSON.parse(localStorage.getItem(SYNC_DIAG_KEY) || "[]");
-    localStorage.removeItem(SYNC_DIAG_KEY);
-    return a;
-  } catch { return []; }
+function readSyncEvents() {
+  try { return JSON.parse(localStorage.getItem(SYNC_DIAG_KEY) || "[]"); } catch { return []; }
+}
+function clearSyncEvents() {
+  try { localStorage.removeItem(SYNC_DIAG_KEY); } catch {}
 }
 
 // A plant with pending edits applied, newest edit per field winning.
@@ -238,7 +247,97 @@ async function sbLoadPlantsById(userId, ids) {
   if (!sb) throw new Error("Supabase not ready");
   const { data, error } = await sb.from("plants").select("*").eq("user_id", userId).in("id", ids);
   if (error) { console.error("sbLoadPlantsById", error); throw error; }
-  return new Map((data || []).filter(r => r.data).map(r => [r.id, { ...r.data, id: r.id }]));
+  (data || []).forEach(rememberCloudRow);
+  return new Set((data || []).filter(r => r.data).map(r => r.id));
+}
+
+// The last version of each plant's cloud row this device has seen, with the
+// row's updated_at (the database stamps it on every write).
+const cloudRows = new Map();      // id -> { at, plant }
+let cloudPlantsLoaded = false;    // true once a full load has succeeded
+let syncToken = null;             // access token for the save made while closing
+function rememberCloudRow(r) {
+  if (!r || !r.data) return;
+  const seen = cloudRows.get(r.id);
+  if (seen && seen.at > r.updated_at) return;   // a slower, older read
+  cloudRows.set(r.id, { at: r.updated_at, plant: { ...r.data, id: r.id } });
+}
+
+// The row to write for a plant's pending edits, or null if the cloud already
+// has all of them.
+function planPlantWrite(base, id, fieldEdits, reason, trouble) {
+  const at = (base && base._at) || {};
+  if (base && Object.keys(fieldEdits).every(f => at[f] === fieldEdits[f].at)) return null;
+  const { plant, set, lost } = applyPlantEdits(base, id, fieldEdits);
+  const entry = { t: new Date().toISOString(), by: PLANT_DEVICE, v: APP_VERSION, why: reason, set };
+  if (lost.length) entry.lost = lost;
+  if (trouble.length) entry.trouble = trouble;
+  plant._log = [...((base && base._log) || []), entry].slice(-PLANT_LOG_MAX);
+  return plant;
+}
+
+// Writes a plant only if its row hasn't changed since this device last saw it.
+// One request, so there is no gap between a read and a write for a closing
+// app to fall into, or for another device's change to be lost in. Returns
+// false if the row had changed (or is gone).
+async function sbUpdatePlantIfUnchanged(userId, plant, seenAt) {
+  const sb = getSupabase();
+  if (!sb) throw new Error("Supabase not ready");
+  const { id, ...data } = plant;
+  const { data: rows, error } = await sb.from("plants").update({ data })
+    .eq("id", id).eq("user_id", userId).eq("updated_at", seenAt).select("id,updated_at,data");
+  if (error) { console.error("sbUpdatePlantIfUnchanged", error); throw error; }
+  if (!rows || !rows.length) return false;
+  rows.forEach(rememberCloudRow);
+  return true;
+}
+
+// Saves one plant's pending edits: write if unchanged, otherwise read the
+// newer row and try again on top of it.
+async function savePlantEdits(userId, id, fieldEdits, reason, trouble) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const seen = cloudRows.get(id);
+    if (seen) {
+      const next = planPlantWrite(seen.plant, id, fieldEdits, reason, trouble);
+      if (!next || await sbUpdatePlantIfUnchanged(userId, next, seen.at)) return;
+    }
+    const found = await sbLoadPlantsById(userId, [id]);
+    if (found.has(id)) continue;
+    cloudRows.delete(id);
+    // Edits to a plant deleted on another device aren't sent; a plant
+    // created here (its name is among the edits) is.
+    if (!fieldEdits.name) return;
+    await sbUpsertPlants(userId, [planPlantWrite(null, id, fieldEdits, reason, trouble)]);
+    await sbLoadPlantsById(userId, [id]);
+    return;
+  }
+  throw new Error("plant kept changing while saving");
+}
+
+// The last save as the app closes. It has to leave in this same instant:
+// nothing after an await is sure to run. So it skips the client library and
+// starts one keepalive request per plant, which the browser finishes on its
+// own. Edits stay pending until a normal save confirms them, and the
+// updated_at check makes a repeat of a save already on its way harmless.
+function sendEditsWhileClosing(userId) {
+  if (!syncToken) return;
+  const edits = readPlantEdits(userId);
+  const trouble = readSyncEvents();
+  Object.keys(edits).forEach(id => {
+    const seen = cloudRows.get(id);
+    if (!seen) return;
+    const next = planPlantWrite(seen.plant, id, edits[id], "closing", trouble);
+    if (!next) return;
+    const { id: _id, ...data } = next;
+    const q = `id=eq.${encodeURIComponent(id)}&user_id=eq.${encodeURIComponent(userId)}&updated_at=eq.${encodeURIComponent(seen.at)}`;
+    try {
+      fetch(`${SUPA_URL}/rest/v1/plants?${q}`, {
+        method: "PATCH", keepalive: true, body: JSON.stringify({ data }),
+        headers: { apikey: SUPA_KEY, Authorization: `Bearer ${syncToken}`,
+                   "Content-Type": "application/json", Prefer: "return=minimal" },
+      }).catch(() => {});
+    } catch {}
+  });
 }
 
 // Like sbSavePlants, but throws on failure so the caller knows to retry.
@@ -265,12 +364,14 @@ function withPendingEdits(cloudPlants, edits) {
 async function sbDeletePlants(userId, ids) {
   const sb = getSupabase();
   if (!sb || !ids || ids.length === 0) return;
+  ids.forEach(id => cloudRows.delete(id));
   await sb.from("plants").delete().eq("user_id", userId).in("id", ids);
 }
 
 async function sbDeletePlant(userId, plantId) {
   const sb = getSupabase();
   if (!sb) return;
+  cloudRows.delete(plantId);
   await sb.from("plants").delete().eq("user_id", userId).eq("id", plantId);
 }
 
@@ -3524,6 +3625,8 @@ function App() {
   const prevPlants    = useRef(null);        // last plant list recordPlantEdits saw
   const fromCloud     = useRef(new WeakSet()); // plant objects taken from the cloud, not edits
   const pushChain     = useRef(Promise.resolve());
+  const launchSync    = useRef(true);
+  const retryTimer    = useRef(null);
   const syncTimers    = useRef({});
   const pendingSyncFns = useRef({});
 
@@ -3533,9 +3636,11 @@ function App() {
     (async () => {
       const sb = await initSupabase();
       const { data: { session } } = await sb.auth.getSession();
+      syncToken = session?.access_token || null;
       if (session?.user) setUser(session.user);
       setAuthLoaded(true);
       sb.auth.onAuthStateChange((_event, session) => {
+        syncToken = session?.access_token || null;
         if (_event !== "INITIAL_SESSION" && _event !== "TOKEN_REFRESHED") noteSyncEvent("auth " + _event);
         if (_event === "PASSWORD_RECOVERY") setPasswordRecovery(true);
         setUser(session?.user || null);
@@ -3621,11 +3726,18 @@ function App() {
             localStorage.removeItem("pt_plants_unsynced");
           } catch {}
           if (Object.keys(pending).length) noteSyncEvent("launch with unsaved edits", Object.keys(pending).length + " plants");
-          const merged = markFromCloud(withPendingEdits(plantsWithPhotos, pending).map(withSortedPhotos));
+          // A plant saved here while this load was still running is newer in
+          // cloudRows than in what the load returned.
+          const base = new Map(basePlants.map(p => [p.id, p]));
+          const current = plantsWithPhotos.map(p => {
+            const row = cloudRows.get(p.id);
+            if (!row || plantRowKey(row.plant) === plantRowKey(base.get(p.id))) return p;
+            return (row.plant.photos || []).length ? row.plant : { ...row.plant, photos: p.photos };
+          });
+          const merged = markFromCloud(withPendingEdits(current, pending).map(withSortedPhotos));
 
           setRooms(resolvedRooms);
           setPlants(merged);
-          if (Object.keys(pending).length) triggerSync("plants", () => pushPlants("retry at launch"));
           if (!sbRooms)  await sbSaveRooms(user.id, DEFAULT_ROOMS);
           if (!sbPlants) await sbSavePlants(user.id, DEFAULT_PLANTS);
 
@@ -3721,6 +3833,7 @@ function App() {
   }, []);
 
   // ── Debounced cloud sync helper ──
+  // Rooms only: plant edits are sent at once (syncPlants).
   // Debouncing avoids firing a Supabase write on every single tap when
   // checking off several plants in a row — but a plain setTimeout can be
   // silently dropped if the tab closes, the app is backgrounded, or the
@@ -3729,6 +3842,8 @@ function App() {
   // next load the stale cloud copy overwrites it, so it reappears as due.
   // The visibilitychange/pagehide listeners below flush any pending write
   // the instant the page starts to disappear, closing that window.
+  const closingRef = useRef(null);
+  closingRef.current = !PREVIEW_MODE && user ? () => sendEditsWhileClosing(user.id) : null;
   function triggerSync(key, fn) {
     if (syncTimers.current[key]) clearTimeout(syncTimers.current[key]);
     pendingSyncFns.current[key] = fn;
@@ -3742,6 +3857,7 @@ function App() {
 
   useEffect(() => {
     function flushPendingSyncs() {
+      if (closingRef.current) closingRef.current();
       Object.keys(pendingSyncFns.current).forEach(key => {
         const fn = pendingSyncFns.current[key];
         if (!fn) return;
@@ -3802,7 +3918,12 @@ function App() {
     }
     const stripped = plants.map(p => hasUnuploadedPhotos(p) ? {...p, photos: [], primaryPhoto: null} : p);
     saveData("pt_plants", stripped);
-    if (!PREVIEW_MODE && user) triggerSync("plants", () => pushPlants("save"));
+    // No delay: the longer a save waits, the more likely the app is closed
+    // first. Quick taps queue up behind the save already running.
+    if (!PREVIEW_MODE && user) {
+      syncPlants(launchSync.current ? "retry at launch" : "save");
+      launchSync.current = false;
+    }
   }, [plants, loaded]);
 
   // Plant objects that came from the cloud (launch, refresh, after a push).
@@ -3837,74 +3958,86 @@ function App() {
     if (any) writePlantEdits(user.id, edits);
   }
 
-  // Sends this device's pending edits: reads each plant's current cloud row,
-  // applies only the edited fields that are newer than the row's, appends to
-  // the row's log, and writes it. One push at a time.
+  // Saves pending edits and shows how it went. A failure is retried every 15
+  // seconds while the app stays open, as well as on return and at launch.
+  async function syncPlants(reason) {
+    if (!Object.keys(readPlantEdits(user.id)).length) return true;
+    clearTimeout(retryTimer.current);
+    setSyncStatus("saving");
+    try {
+      await pushPlants(reason);
+      setSyncStatus("saved");
+      setTimeout(() => setSyncStatus(st => st === "saved" ? "" : st), 2000);
+      return true;
+    } catch {
+      setSyncStatus("error");
+      clearTimeout(retryTimer.current);
+      retryTimer.current = setTimeout(() => syncRef.current("retry"), 15000);
+      return false;
+    }
+  }
+  const syncRef = useRef(syncPlants);
+  syncRef.current = user ? syncPlants : async () => true;
+
+  // Sends this device's pending edits, plant by plant. One push at a time.
   function pushPlants(reason) {
     const run = () => pushPlantsNow(reason);
     pushChain.current = pushChain.current.then(run, run);
     return pushChain.current;
   }
   async function pushPlantsNow(reason) {
-    if (PREVIEW_MODE || !user) return;
+    if (PREVIEW_MODE || !user || !plantsRef.current) return;
     const edits = readPlantEdits(user.id);
-    const local = new Map((plantsRef.current || []).map(p => [p.id, p]));
-    // Plants gone from this device (purged) or still uploading photos wait.
+    const local = new Map(plantsRef.current.map(p => [p.id, p]));
+    // Plants still uploading photos wait.
     const ids = Object.keys(edits).filter(id => local.has(id) && !hasUnuploadedPhotos(local.get(id)));
-    const dropped = Object.keys(edits).filter(id => !local.has(id));
-    if (!ids.length) {
-      if (dropped.length) { dropped.forEach(id => delete edits[id]); writePlantEdits(user.id, edits); }
-      return;
-    }
-    let cloud;
-    try { cloud = await sbLoadPlantsById(user.id, ids); }
-    catch (e) { noteSyncEvent("save failed (read)", (e && (e.message || e.code)) || e); throw e; }
-    const t = new Date().toISOString();
-    const trouble = JSON.parse(localStorage.getItem(SYNC_DIAG_KEY) || "[]");
-    const rows = [];
-    ids.forEach(id => {
-      const fieldEdits = edits[id];
-      // Edits to a plant deleted on another device aren't sent; a plant
-      // created here (its name is among the edits) is.
-      if (!cloud.has(id) && !fieldEdits.name) return;
-      const { plant, set, lost } = applyPlantEdits(cloud.get(id) || null, id, fieldEdits);
-      const entry = { t, by: PLANT_DEVICE, v: APP_VERSION, why: reason, set };
-      if (lost.length) entry.lost = lost;
-      if (trouble.length) entry.trouble = trouble;
-      plant._log = [...((cloud.get(id) || {})._log || []), entry].slice(-PLANT_LOG_MAX);
-      rows.push(plant);
-    });
-    try { await sbUpsertPlants(user.id, rows); }
-    catch (e) { noteSyncEvent("save failed (write)", (e && (e.message || e.code)) || e); throw e; }
-    if (trouble.length) takeSyncEvents();
+    // Edits to plants that no longer exist are dropped, but only once the
+    // cloud has been read: after an offline launch the list is just empty.
+    const done = Object.keys(edits).filter(id => cloudPlantsLoaded && !local.has(id) && !cloudRows.has(id));
+    const trouble = readSyncEvents();
+    let failure = null;
+    const saved = [];
+    await Promise.all(ids.map(async id => {
+      try { await savePlantEdits(user.id, id, edits[id], reason, trouble); saved.push(id); }
+      catch (e) { failure = failure || e || new Error("save failed"); }
+    }));
+    if (saved.length && trouble.length) clearSyncEvents();
     // Clear the edits that were sent, unless the field was edited again since.
     const after = readPlantEdits(user.id);
-    [...ids, ...dropped].forEach(id => {
-      Object.keys(edits[id] || {}).forEach(f => {
+    [...saved, ...done].forEach(id => {
+      Object.keys(edits[id]).forEach(f => {
         if (after[id] && after[id][f] && after[id][f].at === edits[id][f].at) delete after[id][f];
       });
       if (after[id] && !Object.keys(after[id]).length) delete after[id];
     });
-    writePlantEdits(user.id, after);
+    if (saved.length || done.length) writePlantEdits(user.id, after);
     // Show what the cloud now holds for these plants (another device may have
-    // changed other fields), with any edit made here since laid on top.
-    const fresh = new Map(rows.map(r => [r.id,
-      withSortedPhotos(after[r.id] ? applyPlantEdits(r, r.id, after[r.id]).plant : r)]));
-    markFromCloud([...fresh.values()]);
-    setPlants(ps => ps.map(p => fresh.get(p.id) || p));
+    // changed other fields), with any edit made here since laid on top. A
+    // plant changed on screen in this very moment is left for its own save.
+    const shown = new Map(plantsRef.current.map(p => [p.id, p]));
+    const fresh = new Map(saved.filter(id => cloudRows.has(id)).map(id => {
+      const row = cloudRows.get(id).plant;
+      return [id, withSortedPhotos(after[id] ? applyPlantEdits(row, id, after[id]).plant : { ...row })];
+    }));
+    if (fresh.size) {
+      markFromCloud([...fresh.values()]);
+      setPlants(ps => ps.map(p => fresh.has(p.id) && p === shown.get(p.id) ? fresh.get(p.id) : p));
+    }
+    if (failure) {
+      noteSyncEvent("save failed", failure.message || failure.code || failure);
+      throw failure;
+    }
   }
 
   // Coming back to the foreground: send anything still unsaved, then take the
   // cloud copy, so a day-old in-memory list never stands in for the real one.
   async function refreshFromCloud() {
     if (PREVIEW_MODE || !user || !loaded || !plantsRef.current) return;
-    if (pendingSyncFns.current.plants || Object.keys(readPlantEdits(user.id)).length) {
-      try { await pushPlants("retry on return"); } catch { return; }   // offline: keep local state
-    }
+    if (!await syncPlants("retry on return")) return;   // offline: keep local state
     const before = plantsRef.current;
     const cloud = await sbLoadPlants(user.id);
     // Skip if the load failed or anything changed here while it was loading.
-    if (!cloud || plantsRef.current !== before || pendingSyncFns.current.plants) return;
+    if (!cloud || plantsRef.current !== before) return;
     const next = withPendingEdits(cloud, readPlantEdits(user.id));
     const keys = new Map(next.map(p => [p.id, plantRowKey(p)]));
     const same = before.length === next.length && before.every(p => keys.get(p.id) === plantRowKey(p));
@@ -7749,9 +7882,11 @@ function WaterScreen({ rooms, plants, setPlants, todayDate, showCardPhotos=true,
 
   function water(id) {
     const prev = plants.find(p=>p.id===id);
+    // The real date at the tap, never the screen's, which can lag after sleep.
+    const day = fmt(getToday());
     setLeaving(l=>({...l,[id]:true}));
     setTimeout(()=>{
-      setPlants(ps=>ps.map(p=>p.id===id?{...p,lastWatered:fmt(now)}:p));
+      setPlants(ps=>ps.map(p=>p.id===id?{...p,lastWatered:day}:p));
       if (prev) pushUndo && pushUndo("water", id, { lastWatered: prev.lastWatered });
       setLeaving(l=>{const n={...l};delete n[id];return n;});
     },440);
@@ -8037,6 +8172,7 @@ function RepotScreen({ rooms, plants, setPlants, todayDate, showCardPhotos=true,
 
   function repot(id){
     const prev = plants.find(p=>p.id===id);
+    const day = fmt(getToday());
     setLeaving(l=>({...l,[id]:true}));
     setTimeout(()=>{
       setPlants(ps=>ps.map(p=>{
@@ -8046,7 +8182,7 @@ function RepotScreen({ rooms, plants, setPlants, todayDate, showCardPhotos=true,
         // so both stay put rather than stepping up another size.
         const sameSize   = Number(p.nextPotSize) === Number(p.currentPotSize);
         const newNext    = sameSize ? newCurrent : Math.round((newCurrent+1)*2)/2;
-        return {...p, pottedDate:fmt(now), originalPot:false, currentPotSize:newCurrent, nextPotSize:newNext};
+        return {...p, pottedDate:day, originalPot:false, currentPotSize:newCurrent, nextPotSize:newNext};
       }));
       if (prev) pushUndo && pushUndo("repot", id, {
         pottedDate: prev.pottedDate, originalPot: prev.originalPot,

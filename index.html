@@ -265,15 +265,17 @@
       const SUPA_KEY = "sb_publishable_BmUMDvDgTi1B3E-HC0KZrA_tmw9dsoY";
       window.__supabase_client = supabase.createClient(SUPA_URL, SUPA_KEY, {
         auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
-        // A save started as the app goes to the background is sent with
-        // keepalive, so it finishes even if the page is suspended first.
+        // Saves are sent with keepalive, so the browser finishes them even
+        // if the app is closed or suspended the next moment.
         // (This client is the one the app uses; plantalog.jsx's initSupabase
         // only builds one when this script hasn't.)
         global: {
           fetch: function (url, opts) {
             opts = opts || {};
-            if (document.visibilityState === "hidden") {
-              // keepalive bodies are capped at 64 KB; fall back to a normal request.
+            // Keepalive bodies are capped at 64 KB, so not photo uploads.
+            var small = !opts.body || (typeof opts.body === "string" && opts.body.length < 50000);
+            var writing = opts.method && opts.method !== "GET" && opts.method !== "HEAD";
+            if (small && (writing || document.visibilityState === "hidden")) {
               return fetch(url, Object.assign({}, opts, { keepalive: true }))
                 .catch(function () { return fetch(url, opts); });
             }
@@ -292,7 +294,7 @@
       // It runs before Babel loads, so a stale page reloads before doing the
       // slow work, usually before the splash message has appeared.
       (function () {
-        var HERE = "120";
+        var HERE = "121";
         var pending = null;
         // Never reload out from under someone mid-edit: a sheet, dialog, photo
         // viewer or a focused field means unsaved typing could be on screen.
@@ -324,6 +326,6 @@
       })();
     </script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-    <script type="text/babel" src="plantalog.jsx?v=120"></script>
+    <script type="text/babel" src="plantalog.jsx?v=121"></script>
   </body>
 </html>
